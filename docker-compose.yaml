@@ -1,0 +1,139 @@
+# Isolated order service stack: the application image + its own PostgreSQL.
+#
+# Required environment variables (no defaults on purpose, secrets are never committed):
+#   POSTGRES_PASSWORD
+#   INTERNAL_API_KEY   (shared secret used to call the userService internal API)
+#
+# Optional:
+#   POSTGRES_DB=orderdb, POSTGRES_USER=postgres,
+#   ORDER_DB_PORT=5433, ORDER_SERVICE_PORT=8082,
+#   USER_SERVICE_URL=http://user-service-app:8081,
+#   KEYCLOAK_JWK_SET_URI=http://auth-service-keycloak:8080/realms/jacapp/protocol/openid-connect/certs
+#
+# The app joins the shared jacapp-network, where the full stack started from
+# infra/docker-compose.yaml exposes user-app and keycloak.
+# A standalone `docker compose up` still starts the service and its database, but user
+# lookups return 502 until the full stack is up (or USER_SERVICE_URL points to a
+# reachable userService instance).
+#
+# Usage:
+#   POSTGRES_PASSWORD=... INTERNAL_API_KEY=... docker compose up --build -d
+#   docker compose down -v
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: order-service-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-orderdb}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD_is_required}
+    ports:
+      # 5433 on the host to avoid a clash with the userService stack (5432)
+      - "${ORDER_DB_PORT:-5433}:5432"
+    volumes:
+      - order_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - order-service-network
+
+  # Kafka broker for CREATE_PAYMENT events from paymentService (KRaft, no ZooKeeper).
+  # Not exposed to the host: only the order service consumes from it here.
+  kafka:
+    image: apache/kafka:4.0.0
+    container_name: order-service-kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks:
+      - order-service-network
+
+  # Redis cache for userService profiles (optional at runtime: the app degrades
+  # to a cache miss when Redis is unavailable).
+  redis:
+    image: redis:7-alpine
+    container_name: order-service-redis
+    ports:
+      # 6380 on the host to avoid a clash with the userService Redis (6379)
+      - "${ORDER_REDIS_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - order-service-network
+
+  app:
+    build: .
+    container_name: order-service-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    ports:
+      - "${ORDER_SERVICE_PORT:-8082}:8082"
+    environment:
+      - SPRING_PROFILES_ACTIVE=docker
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-orderdb}
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?POSTGRES_PASSWORD_is_required}
+      - USER_SERVICE_URL=${USER_SERVICE_URL:-http://user-service-app:8081}
+      - KEYCLOAK_JWK_SET_URI=${KEYCLOAK_JWK_SET_URI:-http://auth-service-keycloak:8080/realms/jacapp/protocol/openid-connect/certs}
+      # Must match the issuer Keycloak puts into tokens (KC_HOSTNAME in the
+      # full stack; the gateway URL is the default there).
+      - JWT_ISSUER_URI=${JWT_ISSUER_URI:-http://localhost:8080/realms/jacapp}
+      - JWT_AUDIENCE=${JWT_AUDIENCE:-jacapp-api}
+      - INTERNAL_API_KEY=${INTERNAL_API_KEY:?INTERNAL_API_KEY_is_required}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8082/actuator/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 40s
+    networks:
+      - order-service-network
+      - jacapp-network
+
+networks:
+  # Internal network of this stack: only the app talks to its database
+  order-service-network:
+    driver: bridge
+  # Shared network of the whole system. The same network key and name are used by
+  # infra/docker-compose.yaml, so both files reuse one network (created by
+  # whichever stack starts first).
+  jacapp-network:
+    name: jacapp-network
+    driver: bridge
+
+volumes:
+  order_db_data:
+  kafka_data:
