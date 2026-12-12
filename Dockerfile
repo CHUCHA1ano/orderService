@@ -23,5 +23,11 @@ EXPOSE 8082
 
 # application-docker.properties supplies container-network defaults
 ENV SPRING_PROFILES_ACTIVE=docker
+# Container-aware heap: use 75% of the cgroup limit instead of the host RAM.
+# ExitOnOutOfMemoryError restarts the container instead of leaving it wedged.
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -Dfile.encoding=UTF-8"
 
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+HEALTHCHECK --interval=15s --timeout=5s --start-period=40s --retries=10 \
+    CMD wget -qO- http://localhost:8082/actuator/health || exit 1
+
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar"]
