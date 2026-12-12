@@ -18,7 +18,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
-import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -41,7 +41,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     void create_shouldComputeTotalAndEmbedUser() throws Exception {
         Item itemA = createItem("Keyboard", "10.00");
         Item itemB = createItem("Mouse", "5.50");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))
@@ -57,10 +57,10 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                 .andExpect(jsonPath("$.totalPrice").value(25.5))
                 .andExpect(jsonPath("$.items", hasSize(2)))
                 .andExpect(jsonPath("$.user.id").value(userId.toString()))
-                .andExpect(jsonPath("$.user.email").value(EMAIL));
+                .andExpect(jsonPath("$.user.email").value(EMAIL))
+                .andExpect(jsonPath("$.userInfoAvailable").value(true));
 
-        WIREMOCK.verify(getRequestedFor(urlPathEqualTo("/api/internal/users/by-email"))
-                .withQueryParam("email", equalTo(EMAIL))
+        WIREMOCK.verify(getRequestedFor(urlPathEqualTo("/api/internal/users/" + userId))
                 .withHeader("X-Internal-Api-Key", equalTo("test-internal-key")));
     }
 
@@ -121,7 +121,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("POST /api/orders with duplicate item ids returns 400 and saves nothing")
     void create_shouldRejectDuplicateItemIds() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))
@@ -142,7 +142,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                 .name("Expensive")
                 .price(new BigDecimal("99999999.99"))
                 .build());
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))
@@ -160,7 +160,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("POST /api/orders maps a userService 404 to a local 404 and saves nothing")
     void create_shouldReturn404WhenUserDoesNotExist() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserLookupError(404);
+        stubUserByIdError(404);
+        clearUserCache();
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, "ghost@example.com"))
@@ -169,7 +170,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                                 {"items":[{"itemId":"%s","quantity":1}]}
                                 """.formatted(item.getId())))
                 .andExpect(status().isNotFound())
-                .andExpect(jsonPath("$.error").value("User not found: ghost@example.com"));
+                .andExpect(jsonPath("$.error").value(containsString("User not found")));
 
         assertEquals(0, countOrders());
     }
@@ -178,7 +179,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("POST /api/orders maps a userService 5xx to 502 and saves nothing")
     void create_shouldReturn502WhenUserServiceFails() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserLookupError(500);
+        stubUserByIdError(500);
+        clearUserCache();
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))
@@ -196,7 +198,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("POST /api/orders by an inactive user returns 403 and saves nothing")
     void create_shouldRejectInactiveUser() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(EMAIL, userId, false);
+        stubUserById(userId, EMAIL, false);
+        clearUserCache();
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))
@@ -293,22 +296,27 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     void getById_shouldReturnNullUserWhenProfileIsMissing() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserByIdError(404);
+        clearUserCache();
 
         mockMvc.perform(get("/api/orders/{id}", orderId).with(userJwt(userId, EMAIL)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.id").value(orderId))
-                .andExpect(jsonPath("$.user").doesNotExist());
+                .andExpect(jsonPath("$.user").doesNotExist())
+                .andExpect(jsonPath("$.userInfoAvailable").value(false));
     }
 
     @Test
-    @DisplayName("GET /api/orders/{id} still maps a userService outage to 502")
-    void getById_shouldReturn502WhenUserServiceFails() throws Exception {
+    @DisplayName("GET /api/orders/{id} degrades to user=null when userService is unavailable")
+    void getById_shouldDegradeWhenUserServiceFails() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserByIdError(500);
+        clearUserCache();
 
         mockMvc.perform(get("/api/orders/{id}", orderId).with(userJwt(userId, EMAIL)))
-                .andExpect(status().isBadGateway())
-                .andExpect(jsonPath("$.error").value("User service is temporarily unavailable"));
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value(orderId))
+                .andExpect(jsonPath("$.user").doesNotExist())
+                .andExpect(jsonPath("$.userInfoAvailable").value(false));
     }
 
     // --- admin list ---
@@ -317,13 +325,13 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("GET /api/orders applies status/date filters and enriches every row")
     void getAll_shouldApplyFilters() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
         String newOrderId = createOrder(userJwt(userId, EMAIL), item.getId(), 1);
         String paidOrderId = createOrder(userJwt(userId, EMAIL), item.getId(), 2);
         stubUserById(userId, EMAIL);
 
-        mockMvc.perform(patch("/api/orders/{id}", paidOrderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", paidOrderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
                 .andExpect(status().isOk());
@@ -340,7 +348,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                 .andExpect(jsonPath("$.totalElements").value(1));
 
         mockMvc.perform(get("/api/orders")
-                        .param("createdFrom", OffsetDateTime.now().minusDays(1).toString())
+                        .param("startDate", OffsetDateTime.now().minusDays(1).toString())
                         .param("size", "10")
                         .with(adminJwt()))
                 .andExpect(status().isOk())
@@ -353,6 +361,7 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     void getAll_shouldReturnNullUserWhenProfileIsMissing() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserByIdError(404);
+        clearUserCache();
 
         mockMvc.perform(get("/api/orders")
                         .param("size", "10")
@@ -360,7 +369,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content", hasSize(1)))
                 .andExpect(jsonPath("$.content[0].id").value(orderId))
-                .andExpect(jsonPath("$.content[0].user").doesNotExist());
+                .andExpect(jsonPath("$.content[0].user").doesNotExist())
+                .andExpect(jsonPath("$.content[0].userInfoAvailable").value(false));
     }
 
     @Test
@@ -374,15 +384,15 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     // --- orders by user ---
 
     @Test
-    @DisplayName("GET /api/orders/by-user/{userId} returns own orders with a single user lookup")
+    @DisplayName("GET /api/orders/user/{userId} returns own orders with a single user lookup")
     void getAllByUserId_shouldAllowSelf() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
         createOrder(userJwt(userId, EMAIL), item.getId(), 1);
         createOrder(userJwt(userId, EMAIL), item.getId(), 2);
         stubUserById(userId, EMAIL);
 
-        mockMvc.perform(get("/api/orders/by-user/{userId}", userId)
+        mockMvc.perform(get("/api/orders/user/{userId}", userId)
                         .with(userJwt(userId, EMAIL)))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content", hasSize(2)))
@@ -396,20 +406,20 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("GET /api/orders/by-user/{userId} for another user returns 403")
+    @DisplayName("GET /api/orders/user/{userId} for another user returns 403")
     void getAllByUserId_shouldForbidForeignUser() throws Exception {
-        mockMvc.perform(get("/api/orders/by-user/{userId}", userId)
+        mockMvc.perform(get("/api/orders/user/{userId}", userId)
                         .with(userJwt(UUID.randomUUID(), "other@example.com")))
                 .andExpect(status().isForbidden());
     }
 
     @Test
-    @DisplayName("GET /api/orders/by-user/{userId} as ADMIN is allowed")
+    @DisplayName("GET /api/orders/user/{userId} as ADMIN is allowed")
     void getAllByUserId_shouldAllowAdmin() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserById(userId, EMAIL);
 
-        mockMvc.perform(get("/api/orders/by-user/{userId}", userId).with(adminJwt()))
+        mockMvc.perform(get("/api/orders/user/{userId}", userId).with(adminJwt()))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.content", hasSize(1)))
                 .andExpect(jsonPath("$.content[0].id").value(orderId));
@@ -418,13 +428,13 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     // --- update ---
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} moves NEW -> PAID and rejects a second change")
+    @DisplayName("PUT /api/orders/{id} moves NEW -> PAID as ADMIN and rejects a second change")
     void update_shouldChangeStatusOfNewOrderOnly() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 2);
         stubUserById(userId, EMAIL);
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
                 .andExpect(status().isOk())
@@ -434,8 +444,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
         assertEquals(1L, jdbcTemplate.queryForObject(
                 "select version from orders where id = ?", Long.class, UUID.fromString(orderId)));
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"CANCELLED\"}"))
                 .andExpect(status().isBadRequest())
@@ -443,11 +453,27 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} by another user returns 403")
+    @DisplayName("PUT /api/orders/{id} rejects a status change by a non-admin owner")
+    void update_shouldRejectStatusChangeByNonAdmin() throws Exception {
+        String orderId = givenOrderFor(userId, EMAIL, 1);
+
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(userJwt(userId, EMAIL))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"PAID\"}"))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").value("Access denied"));
+
+        assertEquals("NEW", jdbcTemplate.queryForObject(
+                "select status from orders where id = ?", String.class, UUID.fromString(orderId)));
+    }
+
+    @Test
+    @DisplayName("PUT /api/orders/{id} by another user returns 403")
     void update_shouldForbidForeignOrder() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
+        mockMvc.perform(put("/api/orders/{id}", orderId)
                         .with(userJwt(UUID.randomUUID(), "other@example.com"))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
@@ -455,27 +481,30 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} returns 200 with user=null when the profile is missing")
+    @DisplayName("PUT /api/orders/{id} returns 200 with user=null when the profile is missing")
     void update_shouldReturnNullUserWhenProfileIsMissing() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserByIdError(404);
+        clearUserCache();
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("PAID"))
-                .andExpect(jsonPath("$.user").doesNotExist());
+                .andExpect(jsonPath("$.user").doesNotExist())
+                .andExpect(jsonPath("$.userInfoAvailable").value(false));
     }
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} by an inactive owner returns 403 and keeps the status")
+    @DisplayName("PUT /api/orders/{id} by an inactive owner returns 403 and keeps the status")
     void update_shouldRejectInactiveOwner() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserById(userId, EMAIL, false);
+        clearUserCache();
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
+        mockMvc.perform(put("/api/orders/{id}", orderId)
                         .with(userJwt(userId, EMAIL))
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
@@ -489,12 +518,13 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} as ADMIN is allowed for an inactive owner")
+    @DisplayName("PUT /api/orders/{id} as ADMIN is allowed for an inactive owner")
     void update_shouldAllowAdminForInactiveOwner() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserById(userId, EMAIL, false);
+        clearUserCache();
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
+        mockMvc.perform(put("/api/orders/{id}", orderId)
                         .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
@@ -504,13 +534,16 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("PATCH /api/orders/{id} loads the owner profile exactly once")
+    @DisplayName("PUT /api/orders/{id} loads the owner profile exactly once")
     void update_shouldLoadOwnerProfileOnce() throws Exception {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserById(userId, EMAIL);
+        clearUserCache();
+        // creation itself looked the profile up; only the update must be counted
+        WIREMOCK.resetRequests();
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
                 .andExpect(status().isOk())
@@ -547,6 +580,9 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         // no by-id stub: any profile lookup during delete would fail loudly
         stubUserByIdError(500);
+        clearUserCache();
+        // creation itself looked the profile up; only the delete must stay silent
+        WIREMOCK.resetRequests();
 
         mockMvc.perform(delete("/api/orders/{id}", orderId).with(userJwt(userId, EMAIL)))
                 .andExpect(status().isNoContent());
@@ -560,8 +596,8 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
         String orderId = givenOrderFor(userId, EMAIL, 1);
         stubUserById(userId, EMAIL);
 
-        mockMvc.perform(patch("/api/orders/{id}", orderId)
-                        .with(userJwt(userId, EMAIL))
+        mockMvc.perform(put("/api/orders/{id}", orderId)
+                        .with(adminJwt())
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"status\":\"PAID\"}"))
                 .andExpect(status().isOk());
@@ -579,9 +615,34 @@ class OrderControllerIntegrationTest extends AbstractOrderIntegrationTest {
                 .andExpect(jsonPath("$.status").value("PAID"));
     }
 
+    // --- protocol errors ---
+
+    @Test
+    @DisplayName("PUT /api/orders/{id} returns 405 instead of 500")
+    void update_shouldReturn405ForUnsupportedMethod() throws Exception {
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .patch("/api/orders/{id}", UUID.randomUUID())
+                        .with(adminJwt())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"PAID\"}"))
+                .andExpect(status().isMethodNotAllowed())
+                .andExpect(jsonPath("$.error").value("HTTP method not allowed"));
+    }
+
+    @Test
+    @DisplayName("POST /api/orders with an unsupported content type returns 415 instead of 500")
+    void create_shouldReturn415ForUnsupportedMediaType() throws Exception {
+        mockMvc.perform(post("/api/orders")
+                        .with(userJwt(userId, EMAIL))
+                        .contentType(MediaType.TEXT_PLAIN)
+                        .content("not json"))
+                .andExpect(status().isUnsupportedMediaType())
+                .andExpect(jsonPath("$.error").value("Unsupported media type"));
+    }
+
     private String givenOrderFor(UUID ownerId, String email, int quantity) throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(email, ownerId);
+        stubUserById(ownerId, email);
         return createOrder(userJwt(ownerId, email), item.getId(), quantity);
     }
 

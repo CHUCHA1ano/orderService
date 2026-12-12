@@ -9,7 +9,6 @@ import java.util.UUID;
 
 import static org.hamcrest.Matchers.hasSize;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -144,7 +143,7 @@ class ItemControllerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("DELETE /api/items/{id} referenced by an order returns 409")
     void delete_shouldRejectItemReferencedByOrder() throws Exception {
         Item item = createItem("Keyboard", "49.99");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
         createOrder(userJwt(userId, EMAIL), item.getId(), 1);
 
         mockMvc.perform(delete("/api/items/{id}", item.getId()).with(adminJwt()))
@@ -155,19 +154,21 @@ class ItemControllerIntegrationTest extends AbstractOrderIntegrationTest {
     }
 
     @Test
-    @DisplayName("DELETE /api/items/{id} succeeds when the only reference is a soft-deleted order")
-    void delete_shouldAllowItemReferencedOnlyByDeletedOrder() throws Exception {
+    @DisplayName("DELETE /api/items/{id} returns 409 when the only reference is a soft-deleted order")
+    void delete_shouldRejectItemReferencedOnlyByDeletedOrder() throws Exception {
         Item item = createItem("Keyboard", "49.99");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
         String orderId = createOrder(userJwt(userId, EMAIL), item.getId(), 1);
 
         mockMvc.perform(delete("/api/orders/{id}", orderId).with(userJwt(userId, EMAIL)))
                 .andExpect(status().isNoContent());
 
         mockMvc.perform(delete("/api/items/{id}", item.getId()).with(adminJwt()))
-                .andExpect(status().isNoContent());
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.error").exists());
 
-        assertFalse(itemRepository.existsById(item.getId()), "a deleted order must not pin the item");
+        assertTrue(itemRepository.existsById(item.getId()),
+                "a soft-deleted order still references the item, so it must stay");
     }
 
     @Test

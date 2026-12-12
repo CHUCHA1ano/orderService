@@ -34,6 +34,7 @@ import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.transaction.support.TransactionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -127,14 +128,14 @@ class OrderServiceTest {
     void create_shouldComputeTotalFromItemPrices_andEmbedUser() {
         OrderCreateDto dto = createDto(itemDto(itemA, 2), itemDto(itemB, 1));
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(user);
+        when(userServiceClient.getUserById(userId)).thenReturn(user);
         when(itemRepository.findAllById(Set.of(itemA.getId(), itemB.getId())))
                 .thenReturn(List.of(itemA, itemB));
         when(orderMapper.toEntity(dto)).thenReturn(order);
         when(orderRepository.save(order)).thenReturn(order);
         when(orderMapper.toResponse(order, user)).thenReturn(responseDto);
 
-        OrderResponseDto result = orderService.create("john@example.com", dto);
+        OrderResponseDto result = orderService.create(userId, dto);
 
         assertSame(responseDto, result);
         assertEquals(userId, order.getUserId());
@@ -143,7 +144,7 @@ class OrderServiceTest {
         assertEquals(2, order.getItems().size());
         assertEquals(2, order.getItems().get(0).getQuantity());
         assertSame(itemA, order.getItems().get(0).getItem());
-        verify(userServiceClient).getUserByEmail("john@example.com");
+        verify(userServiceClient).getUserById(userId);
         verify(orderRepository).save(order);
     }
 
@@ -151,11 +152,11 @@ class OrderServiceTest {
     void create_shouldThrowItemNotFoundException_whenItemDoesNotExist() {
         OrderCreateDto dto = createDto(itemDto(itemA, 1), itemDto(itemB, 1));
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(user);
+        when(userServiceClient.getUserById(userId)).thenReturn(user);
         when(itemRepository.findAllById(Set.of(itemA.getId(), itemB.getId())))
                 .thenReturn(List.of(itemA));
 
-        assertThrows(ItemNotFoundException.class, () -> orderService.create("john@example.com", dto));
+        assertThrows(ItemNotFoundException.class, () -> orderService.create(userId, dto));
         verify(orderRepository, never()).save(any());
     }
 
@@ -163,10 +164,10 @@ class OrderServiceTest {
     void create_shouldRejectDuplicateItemIds() {
         OrderCreateDto dto = createDto(itemDto(itemA, 1), itemDto(itemA, 2));
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(user);
+        when(userServiceClient.getUserById(userId)).thenReturn(user);
 
         assertThrows(DuplicateOrderItemException.class,
-                () -> orderService.create("john@example.com", dto));
+                () -> orderService.create(userId, dto));
         verifyNoInteractions(itemRepository);
         verify(orderRepository, never()).save(any());
     }
@@ -180,24 +181,25 @@ class OrderServiceTest {
                 .build();
         OrderCreateDto dto = createDto(itemDto(expensive, 1000));
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(user);
+        when(userServiceClient.getUserById(userId)).thenReturn(user);
         when(itemRepository.findAllById(Set.of(expensive.getId())))
                 .thenReturn(List.of(expensive));
         when(orderMapper.toEntity(dto)).thenReturn(order);
 
         assertThrows(OrderTotalOverflowException.class,
-                () -> orderService.create("john@example.com", dto));
+                () -> orderService.create(userId, dto));
         verify(orderRepository, never()).save(any());
     }
 
     @Test
     void create_shouldPropagateUserNotFoundException_andNotOpenTransaction() {
         OrderCreateDto dto = createDto(itemDto(itemA, 1));
+        UUID missingId = UUID.randomUUID();
 
-        when(userServiceClient.getUserByEmail("missing@example.com"))
-                .thenThrow(new UserNotFoundException("User not found: missing@example.com"));
+        when(userServiceClient.getUserById(missingId))
+                .thenThrow(new UserNotFoundException("User not found: " + missingId));
 
-        assertThrows(UserNotFoundException.class, () -> orderService.create("missing@example.com", dto));
+        assertThrows(UserNotFoundException.class, () -> orderService.create(missingId, dto));
         verify(transactionTemplate, never()).execute(any());
         verifyNoInteractions(itemRepository);
     }
@@ -207,9 +209,9 @@ class OrderServiceTest {
         OrderCreateDto dto = createDto(itemDto(itemA, 1));
         UserDto inactive = new UserDto(userId, "John", "Doe", "john@example.com", false);
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(inactive);
+        when(userServiceClient.getUserById(userId)).thenReturn(inactive);
 
-        assertThrows(InactiveUserException.class, () -> orderService.create("john@example.com", dto));
+        assertThrows(InactiveUserException.class, () -> orderService.create(userId, dto));
         verify(transactionTemplate, never()).execute(any());
         verifyNoInteractions(itemRepository);
         verify(orderRepository, never()).save(any());
@@ -220,9 +222,9 @@ class OrderServiceTest {
         OrderCreateDto dto = createDto(itemDto(itemA, 1));
         UserDto noFlag = new UserDto(userId, "John", "Doe", "john@example.com", null);
 
-        when(userServiceClient.getUserByEmail("john@example.com")).thenReturn(noFlag);
+        when(userServiceClient.getUserById(userId)).thenReturn(noFlag);
 
-        assertThrows(InactiveUserException.class, () -> orderService.create("john@example.com", dto));
+        assertThrows(InactiveUserException.class, () -> orderService.create(userId, dto));
         verify(transactionTemplate, never()).execute(any());
     }
 
@@ -369,23 +371,36 @@ class OrderServiceTest {
     }
 
     @Test
-    void update_shouldChangeStatusOfNewOrder() {
+    void update_shouldChangeStatusOfNewOrderAsAdmin() {
+        OrderUpdateDto dto = OrderUpdateDto.builder().status(OrderStatus.PAID).build();
+
+        when(orderRepository.findByIdWithItems(orderId)).thenReturn(Optional.of(order));
+        when(orderRepository.save(order)).thenReturn(order);
+        when(userServiceClient.getUserById(userId)).thenReturn(user);
+        when(orderMapper.toResponse(order, user)).thenReturn(responseDto);
+
+        OrderResponseDto result = orderService.update(orderId, dto, true);
+
+        assertSame(responseDto, result);
+        verify(orderMapper).updateEntity(dto, order);
+        // the profile is loaded once after the transaction for the response
+        verify(userServiceClient, times(1)).getUserById(userId);
+        verify(orderRepository, never()).findUserIdById(any());
+        // a status-only update is a real row change, no forced bump is needed
+        verify(entityManager, never()).lock(any(), any());
+    }
+
+    @Test
+    void update_shouldRejectStatusChangeByNonAdmin() {
         OrderUpdateDto dto = OrderUpdateDto.builder().status(OrderStatus.PAID).build();
 
         when(orderRepository.findUserIdById(orderId)).thenReturn(Optional.of(userId));
         when(userServiceClient.getUserById(userId)).thenReturn(user);
         when(orderRepository.findByIdWithItems(orderId)).thenReturn(Optional.of(order));
-        when(orderRepository.save(order)).thenReturn(order);
-        when(orderMapper.toResponse(order, user)).thenReturn(responseDto);
 
-        OrderResponseDto result = orderService.update(orderId, dto, false);
-
-        assertSame(responseDto, result);
-        verify(orderMapper).updateEntity(dto, order);
-        // profile is loaded once before the transaction and reused in the response
-        verify(userServiceClient, times(1)).getUserById(userId);
-        // a status-only update is a real row change, no forced bump is needed
-        verify(entityManager, never()).lock(any(), any());
+        assertThrows(AccessDeniedException.class,
+                () -> orderService.update(orderId, dto, false));
+        verify(orderRepository, never()).save(any());
     }
 
     @Test
@@ -442,14 +457,13 @@ class OrderServiceTest {
     void update_shouldReturnNullUserWhenProfileIsMissing() {
         OrderUpdateDto dto = OrderUpdateDto.builder().status(OrderStatus.PAID).build();
 
-        when(orderRepository.findUserIdById(orderId)).thenReturn(Optional.of(userId));
-        when(userServiceClient.getUserById(userId))
-                .thenThrow(new UserNotFoundException("User not found"));
         when(orderRepository.findByIdWithItems(orderId)).thenReturn(Optional.of(order));
         when(orderRepository.save(order)).thenReturn(order);
+        when(userServiceClient.getUserById(userId))
+                .thenThrow(new UserNotFoundException("User not found"));
         when(orderMapper.toResponse(order, null)).thenReturn(responseDto);
 
-        OrderResponseDto result = orderService.update(orderId, dto, false);
+        OrderResponseDto result = orderService.update(orderId, dto, true);
 
         assertSame(responseDto, result);
         verify(orderMapper).toResponse(order, null);
@@ -459,17 +473,15 @@ class OrderServiceTest {
     @Test
     void update_shouldRejectChangesToFinalizedOrder() {
         order.setStatus(OrderStatus.PAID);
-        when(orderRepository.findUserIdById(orderId)).thenReturn(Optional.of(userId));
-        when(userServiceClient.getUserById(userId)).thenReturn(user);
         when(orderRepository.findByIdWithItems(orderId)).thenReturn(Optional.of(order));
 
         OrderUpdateDto statusChange = OrderUpdateDto.builder().status(OrderStatus.CANCELLED).build();
         assertThrows(InvalidOrderStateException.class,
-                () -> orderService.update(orderId, statusChange, false));
+                () -> orderService.update(orderId, statusChange, true));
 
         OrderUpdateDto itemsChange = OrderUpdateDto.builder().items(List.of(itemDto(itemA, 1))).build();
         assertThrows(InvalidOrderStateException.class,
-                () -> orderService.update(orderId, itemsChange, false));
+                () -> orderService.update(orderId, itemsChange, true));
 
         verify(orderRepository, never()).save(any());
     }
@@ -487,11 +499,10 @@ class OrderServiceTest {
     @Test
     void delete_shouldSoftDeleteNewOrder() {
         when(orderRepository.findById(orderId)).thenReturn(Optional.of(order));
-        when(orderRepository.softDelete(orderId)).thenReturn(1);
 
         orderService.delete(orderId);
 
-        verify(orderRepository).softDelete(orderId);
+        verify(orderRepository).delete(order);
     }
 
     @Test
@@ -501,7 +512,7 @@ class OrderServiceTest {
 
         assertThrows(OrderNotDeletableException.class, () -> orderService.delete(orderId));
 
-        verify(orderRepository, never()).softDelete(any());
+        verify(orderRepository, never()).delete(any(Order.class));
     }
 
     @Test
@@ -510,14 +521,6 @@ class OrderServiceTest {
 
         assertThrows(OrderNotFoundException.class, () -> orderService.delete(orderId));
 
-        verify(orderRepository, never()).softDelete(any());
-    }
-
-    @Test
-    void delete_shouldThrowOrderNotFoundException_whenNothingWasUpdated() {
-        when(orderRepository.findById(orderId)).thenReturn(Optional.of(order));
-        when(orderRepository.softDelete(orderId)).thenReturn(0);
-
-        assertThrows(OrderNotFoundException.class, () -> orderService.delete(orderId));
+        verify(orderRepository, never()).delete(any(Order.class));
     }
 }

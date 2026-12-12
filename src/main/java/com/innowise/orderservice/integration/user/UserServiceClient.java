@@ -7,6 +7,7 @@ import com.innowise.orderservice.util.PiiMasker;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.cache.annotation.Cacheable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Service;
@@ -24,6 +25,7 @@ public class UserServiceClient {
     private static final Logger log = LoggerFactory.getLogger(UserServiceClient.class);
 
     private static final String API_KEY_HEADER = "X-Internal-Api-Key";
+    private static final String USERS_CACHE = "users";
 
     private final RestClient restClient;
 
@@ -40,14 +42,12 @@ public class UserServiceClient {
                 .build();
     }
 
-    @CircuitBreaker(name = "userService", fallbackMethod = "unavailableByEmail")
-    public UserDto getUserByEmail(String email) {
-        return call(() -> restClient.get()
-                .uri("/api/internal/users/by-email?email={email}", email)
-                .retrieve()
-                .body(UserDto.class), "by-email", email);
-    }
-
+    /**
+     * The order owner is identified by the {@code user_id} claim, so the profile
+     * is always looked up by id. Results are cached in Redis: order reads must
+     * not call userService for every row on every request.
+     */
+    @Cacheable(cacheNames = USERS_CACHE, key = "#id")
     @CircuitBreaker(name = "userService", fallbackMethod = "unavailableById")
     public UserDto getUserById(UUID id) {
         return call(() -> restClient.get()
@@ -63,12 +63,6 @@ public class UserServiceClient {
      * everything else becomes the same temporary-unavailability error, so an
      * open circuit is a 502, never a 500.
      */
-    private UserDto unavailableByEmail(String email, Throwable ex) {
-        log.warn("User service call rejected (lookup=by-email, key={}): {}",
-                PiiMasker.maskEmails(email), ex.toString());
-        return rethrowOrUnavailable(ex);
-    }
-
     private UserDto unavailableById(UUID id, Throwable ex) {
         log.warn("User service call rejected (lookup=by-id, key={}): {}", id, ex.toString());
         return rethrowOrUnavailable(ex);

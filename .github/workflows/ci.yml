@@ -3,7 +3,8 @@
 # Stages:
 #   build          - compile and package the Spring Boot application
 #   test           - unit tests (surefire) + integration tests (failsafe:
-#                    Testcontainers PostgreSQL + in-process WireMock)
+#                    Testcontainers PostgreSQL + Redis + Kafka, in-process WireMock)
+#   sonar          - optional Sonar analysis, runs only when credentials exist
 #   code-analysis  - CodeQL static analysis (optional, does not block the pipeline)
 #   docker         - build the application image and publish it as a tar artifact
 #
@@ -17,11 +18,13 @@ on:
   push:
     branches:
       - main
+      - master
       - develop
       - 'feature/**'
   pull_request:
     branches:
       - main
+      - master
       - develop
   workflow_dispatch:
 
@@ -71,7 +74,7 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     needs: build
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - name: Check out the code
         uses: actions/checkout@v4
@@ -107,6 +110,56 @@ jobs:
           name: jacoco-report
           path: target/site/jacoco/
           retention-days: 7
+
+  # --- Stage 2b: Sonar (optional) -------------------------------------------
+  # Gated by repository secrets: without SONAR_TOKEN / SONAR_HOST_URL every step
+  # is skipped, so forks and local runs stay green. JaCoCo XML is reused.
+  sonar:
+    name: Sonar
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 30
+    steps:
+      - name: Check Sonar credentials
+        id: sonar-config
+        run: |
+          if [ -n "${{ secrets.SONAR_TOKEN }}" ] && [ -n "${{ secrets.SONAR_HOST_URL }}" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "Sonar credentials are not configured; skipping analysis."
+          fi
+
+      - name: Check out the code
+        if: steps.sonar-config.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        if: steps.sonar-config.outputs.enabled == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Make the Maven wrapper executable
+        if: steps.sonar-config.outputs.enabled == 'true'
+        run: chmod +x mvnw
+
+      - name: Analyse with Sonar
+        if: steps.sonar-config.outputs.enabled == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+          SONAR_PROJECT_KEY: ${{ secrets.SONAR_PROJECT_KEY }}
+          SONAR_ORGANIZATION: ${{ secrets.SONAR_ORGANIZATION }}
+        run: |
+          ./mvnw -B -ntp verify sonar:sonar \
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN" \
+            -Dsonar.projectKey="${SONAR_PROJECT_KEY:-CHUCHA1ano_orderService}" \
+            -Dsonar.organization="$SONAR_ORGANIZATION" \
+            -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml
 
   # --- Stage 3: Code analysis (optional) ------------------------------------
   # CodeQL is free for public repositories and needs no token. Results are

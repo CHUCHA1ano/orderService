@@ -2,28 +2,34 @@ package com.innowise.orderservice.integration;
 
 import com.github.tomakehurst.wiremock.WireMockServer;
 import com.jayway.jsonpath.JsonPath;
+import com.innowise.orderservice.config.CacheConfig;
 import com.innowise.orderservice.model.entity.Item;
 import com.innowise.orderservice.repository.ItemRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.security.core.authority.SimpleGrantedAuthority;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.kafka.KafkaContainer;
 import org.testcontainers.utility.DockerImageName;
+import tools.jackson.databind.ObjectMapper;
 
 import java.math.BigDecimal;
 import java.util.UUID;
 
 import static com.github.tomakehurst.wiremock.client.WireMock.aResponse;
-import static com.github.tomakehurst.wiremock.client.WireMock.equalTo;
 import static com.github.tomakehurst.wiremock.client.WireMock.get;
 import static com.github.tomakehurst.wiremock.client.WireMock.okJson;
 import static com.github.tomakehurst.wiremock.client.WireMock.urlMatching;
@@ -34,11 +40,13 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
- * Singleton-container pattern: the Postgres container and the in-process WireMock
- * server are started once per JVM and shared by all integration test classes.
+ * Singleton-container pattern: the Postgres, Redis and Kafka containers and the
+ * in-process WireMock server are started once per JVM and shared by all
+ * integration test classes.
  * <p>
  * WireMock replaces the real userService: the client under test performs actual
  * HTTP calls against it (timeouts, API key header, circuit breaker included).
+ * Redis is a real container, so the cache layer is exercised end to end.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -52,9 +60,20 @@ public abstract class AbstractOrderIntegrationTest {
 
     static final WireMockServer WIREMOCK = new WireMockServer(options().dynamicPort());
 
+    static final KafkaContainer KAFKA =
+            new KafkaContainer(DockerImageName.parse("apache/kafka:4.0.0"));
+
+    static final GenericContainer<?> REDIS =
+            new GenericContainer<>(DockerImageName.parse("redis:7-alpine"))
+                    .withExposedPorts(6379);
+
+    private static final String KAFKA_CONSUMER_GROUP = "order-service-test-" + UUID.randomUUID();
+
     static {
         POSTGRES.start();
         WIREMOCK.start();
+        KAFKA.start();
+        REDIS.start();
     }
 
     @DynamicPropertySource
@@ -64,11 +83,22 @@ public abstract class AbstractOrderIntegrationTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
         registry.add("app.integration.user-service.url", WIREMOCK::baseUrl);
         registry.add("app.integration.user-service.api-key", () -> "test-internal-key");
+        registry.add("app.integration.internal.api-key", () -> "test-internal-key");
         registry.add("spring.jpa.show-sql", () -> "false");
+        registry.add("spring.kafka.bootstrap-servers", KAFKA::getBootstrapServers);
+        registry.add("spring.kafka.consumer.group-id", () -> KAFKA_CONSUMER_GROUP);
+        registry.add("spring.data.redis.host", REDIS::getHost);
+        registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
     }
 
     @Autowired
     protected MockMvc mockMvc;
+
+    @Autowired
+    protected KafkaTemplate<String, String> kafkaTemplate;
+
+    @Autowired
+    protected ObjectMapper objectMapper;
 
     @Autowired
     protected ItemRepository itemRepository;
@@ -76,9 +106,25 @@ public abstract class AbstractOrderIntegrationTest {
     @Autowired
     protected JdbcTemplate jdbcTemplate;
 
+    @Autowired
+    protected CacheManager cacheManager;
+
     @BeforeEach
     void resetWireMock() {
         WIREMOCK.resetAll();
+    }
+
+    /**
+     * The user profile cache is shared by the whole Spring context; a value
+     * cached by one test must not leak into the next one (WireMock stubs are
+     * reset between tests).
+     */
+    @BeforeEach
+    void clearUserCache() {
+        Cache cache = cacheManager.getCache(CacheConfig.USERS_CACHE);
+        if (cache != null) {
+            cache.clear();
+        }
     }
 
     /**
@@ -102,16 +148,6 @@ public abstract class AbstractOrderIntegrationTest {
                 """.formatted(id, email, active);
     }
 
-    protected void stubUserByEmail(String email, UUID userId) {
-        stubUserByEmail(email, userId, true);
-    }
-
-    protected void stubUserByEmail(String email, UUID userId, boolean active) {
-        WIREMOCK.stubFor(get(urlPathEqualTo("/api/internal/users/by-email"))
-                .withQueryParam("email", equalTo(email))
-                .willReturn(okJson(userJson(userId, email, active))));
-    }
-
     protected void stubUserById(UUID userId, String email) {
         stubUserById(userId, email, true);
     }
@@ -119,11 +155,6 @@ public abstract class AbstractOrderIntegrationTest {
     protected void stubUserById(UUID userId, String email, boolean active) {
         WIREMOCK.stubFor(get(urlPathEqualTo("/api/internal/users/" + userId))
                 .willReturn(okJson(userJson(userId, email, active))));
-    }
-
-    protected void stubUserLookupError(int status) {
-        WIREMOCK.stubFor(get(urlPathEqualTo("/api/internal/users/by-email"))
-                .willReturn(aResponse().withStatus(status)));
     }
 
     protected void stubUserByIdError(int status) {

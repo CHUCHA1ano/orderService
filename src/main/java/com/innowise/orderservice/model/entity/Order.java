@@ -15,6 +15,7 @@ import lombok.Builder;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
+import org.hibernate.annotations.SQLDelete;
 import org.hibernate.annotations.SQLRestriction;
 import org.hibernate.annotations.UuidGenerator;
 
@@ -31,6 +32,7 @@ import java.util.UUID;
 @Entity
 @Table(name = "orders")
 @SQLRestriction("deleted = false")
+@SQLDelete(sql = "UPDATE orders SET deleted = true, version = version + 1 WHERE id = ? AND version = ?")
 public class Order extends BaseEntity {
 
     @Id
@@ -64,7 +66,14 @@ public class Order extends BaseEntity {
     @Column(nullable = false)
     private Long version;
 
+    /**
+     * The order is soft-deleted ({@link SQLDelete}), so positions must survive
+     * the deletion: a soft-deleted order still references its historical items,
+     * and an item referenced by any order (even a deleted one) must stay
+     * protected from deletion. PERSIST/MERGE are all that create needs; removed
+     * positions are deleted explicitly by the service on update.
+     */
     @Builder.Default
-    @OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)
+    @OneToMany(mappedBy = "order", cascade = {CascadeType.PERSIST, CascadeType.MERGE})
     private List<OrderItem> items = new ArrayList<>();
 }

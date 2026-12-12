@@ -130,7 +130,6 @@ class ItemServiceTest {
 
         itemService.delete(itemId);
 
-        verify(itemRepository).deleteItemsFromDeletedOrders(itemId);
         verify(itemRepository).delete(item);
     }
 
@@ -140,7 +139,6 @@ class ItemServiceTest {
         when(itemRepository.existsOrderItemByItemId(itemId)).thenReturn(true);
 
         assertThrows(ItemInUseException.class, () -> itemService.delete(itemId));
-        verify(itemRepository, never()).deleteItemsFromDeletedOrders(any());
         verify(itemRepository, never()).delete(any(Item.class));
     }
 

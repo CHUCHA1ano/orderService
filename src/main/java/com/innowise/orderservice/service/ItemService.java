@@ -56,9 +56,6 @@ public class ItemService {
         if (itemRepository.existsOrderItemByItemId(id)) {
             throw new ItemInUseException("Item is referenced by orders and cannot be deleted: " + id);
         }
-        // Active orders are rejected above; positions of soft-deleted orders
-        // still hold a RESTRICT FK and must be removed first.
-        itemRepository.deleteItemsFromDeletedOrders(id);
         itemRepository.delete(item);
     }
 

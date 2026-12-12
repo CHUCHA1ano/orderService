@@ -26,11 +26,18 @@ public class OrderResponseDto {
     private List<OrderItemResponseDto> items;
 
     /**
-     * Null when the profile no longer exists in userService; the order itself
-     * remains readable.
+     * Null when the profile no longer exists in userService or when userService
+     * is temporarily unavailable; the order itself remains readable.
      */
     @Schema(nullable = true)
     private UserDto user;
+
+    /**
+     * {@code false} when {@link #user} could not be resolved (missing profile or
+     * userService outage), so clients can distinguish "no user data" from "user
+     * without this field".
+     */
+    private Boolean userInfoAvailable;
 
     private OffsetDateTime createdAt;
     private OffsetDateTime updatedAt;

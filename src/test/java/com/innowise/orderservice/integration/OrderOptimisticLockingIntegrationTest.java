@@ -47,7 +47,7 @@ class OrderOptimisticLockingIntegrationTest extends AbstractOrderIntegrationTest
     @DisplayName("Two concurrent updates loaded from the same snapshot cannot both commit")
     void concurrentUpdates_shouldFailWithOptimisticLock() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
         String orderId = createOrder(userJwt(userId, EMAIL), item.getId(), 1);
         UUID orderUuid = UUID.fromString(orderId);
 

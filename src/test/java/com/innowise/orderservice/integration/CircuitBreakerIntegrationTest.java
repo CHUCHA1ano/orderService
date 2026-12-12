@@ -50,7 +50,7 @@ class CircuitBreakerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("An open circuit breaker returns 502 without calling userService")
     void openCircuitBreaker_shouldReturn502WithoutCallingUserService() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserLookupError(500);
+        stubUserByIdError(500);
 
         for (int call = 0; call < MINIMUM_CALLS; call++) {
             expectCreateUnavailable(item.getId());
@@ -64,7 +64,7 @@ class CircuitBreakerIntegrationTest extends AbstractOrderIntegrationTest {
         expectCreateUnavailable(item.getId());
 
         WIREMOCK.verify(MINIMUM_CALLS,
-                getRequestedFor(urlPathEqualTo("/api/internal/users/by-email")));
+                getRequestedFor(urlPathEqualTo("/api/internal/users/" + userId)));
         assertEquals(0, jdbcTemplate.queryForObject("select count(*) from orders", Integer.class),
                 "no order may be persisted when the profile lookup fails");
     }
@@ -73,7 +73,7 @@ class CircuitBreakerIntegrationTest extends AbstractOrderIntegrationTest {
     @DisplayName("Resetting the circuit breaker restores normal calls")
     void resetBreaker_shouldAllowCallsAgain() throws Exception {
         Item item = createItem("Keyboard", "10.00");
-        stubUserLookupError(500);
+        stubUserByIdError(500);
 
         for (int call = 0; call < MINIMUM_CALLS; call++) {
             expectCreateUnavailable(item.getId());
@@ -82,7 +82,7 @@ class CircuitBreakerIntegrationTest extends AbstractOrderIntegrationTest {
                 circuitBreakerRegistry.circuitBreaker(BREAKER_NAME).getState());
 
         circuitBreakerRegistry.circuitBreaker(BREAKER_NAME).reset();
-        stubUserByEmail(EMAIL, userId);
+        stubUserById(userId, EMAIL);
 
         mockMvc.perform(post("/api/orders")
                         .with(userJwt(userId, EMAIL))

@@ -40,5 +40,6 @@ public interface OrderMapper {
     @Mapping(target = "createdAt", source = "order.createdAt")
     @Mapping(target = "updatedAt", source = "order.updatedAt")
     @Mapping(target = "user", source = "user")
+    @Mapping(target = "userInfoAvailable", expression = "java(user != null)")
     OrderResponseDto toResponse(Order order, UserDto user);
 }

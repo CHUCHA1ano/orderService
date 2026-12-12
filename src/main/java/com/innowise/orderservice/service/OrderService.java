@@ -8,6 +8,7 @@ import com.innowise.orderservice.exception.OrderNotDeletableException;
 import com.innowise.orderservice.exception.OrderNotFoundException;
 import com.innowise.orderservice.exception.OrderTotalOverflowException;
 import com.innowise.orderservice.exception.UserNotFoundException;
+import com.innowise.orderservice.exception.UserServiceIntegrationException;
 import com.innowise.orderservice.integration.user.UserServiceClient;
 import com.innowise.orderservice.integration.user.dto.UserDto;
 import com.innowise.orderservice.mapper.OrderMapper;
@@ -25,10 +26,13 @@ import com.innowise.orderservice.repository.spec.OrderSpecifications;
 import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import lombok.RequiredArgsConstructor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.domain.Specification;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -47,6 +51,8 @@ import java.util.stream.Collectors;
 @RequiredArgsConstructor
 public class OrderService {
 
+    private static final Logger log = LoggerFactory.getLogger(OrderService.class);
+
     /**
      * {@code orders.total_price} is {@code NUMERIC(12,2)}, so anything above this
      * value would be rejected by the database as a 500; it is a bad request.
@@ -63,17 +69,21 @@ public class OrderService {
     /**
      * The user lookup (external HTTP call) happens BEFORE any transaction opens,
      * and the local writes run in a short TransactionTemplate block (mentor rule:
-     * external calls are never inside DB transactions). {@code cascade = ALL}
+     * external calls are never inside DB transactions). {@code cascade = PERSIST/MERGE}
      * persists the order and its positions in one save; the total is computed
      * from actual item prices, never from client input.
+     * <p>
+     * The owner id comes from the {@code user_id} claim, so no email lookup is
+     * needed; the profile is fetched only to verify that the user is active and
+     * to enrich the response.
      */
-    public OrderResponseDto create(String userEmail, OrderCreateDto dto) {
-        UserDto user = userServiceClient.getUserByEmail(userEmail);
+    public OrderResponseDto create(UUID userId, OrderCreateDto dto) {
+        UserDto user = userServiceClient.getUserById(userId);
         requireActive(user);
         Order saved = transactionTemplate.execute(status -> {
             Map<UUID, Item> itemsById = resolveItems(dto.getItems());
             Order order = orderMapper.toEntity(dto);
-            order.setUserId(user.id());
+            order.setUserId(userId);
             order.setStatus(OrderStatus.NEW);
             order.setTotalPrice(BigDecimal.ZERO);
             addItems(order, dto.getItems(), itemsById);
@@ -143,19 +153,23 @@ public class OrderService {
 
     /**
      * Partial update: null DTO fields keep their values; a non-null items list
-     * replaces the whole set via orphanRemoval. Finalized orders (PAID/CANCELLED)
-     * cannot be modified. A non-admin actor must be active, and the profile is
-     * loaded once before the transaction and reused in the response. ADMINS skip
-     * the active check (same rule as {@code ActiveUserFilter} in userService).
+     * replaces the whole set (old positions are removed explicitly, because the
+     * mapping must not cascade REMOVE — see {@link Order#getItems()}). Finalized
+     * orders (PAID/CANCELLED) cannot be modified. Only an ADMIN may change the
+     * order status. A non-admin actor must be active, and the profile is loaded
+     * once before the transaction and reused in the response. ADMINS skip the
+     * active check (same rule as {@code ActiveUserFilter} in userService).
      */
     public OrderResponseDto update(UUID id, OrderUpdateDto dto, boolean admin) {
         UserDto profile = admin ? null : requireActiveOwner(id);
         Order saved = transactionTemplate.execute(status -> {
             Order order = findWithItemsOrThrow(id);
+            requireAdminForStatusChange(order, dto, admin);
             validateUpdate(order, dto);
             orderMapper.updateEntity(dto, order);
             if (dto.getItems() != null) {
                 Map<UUID, Item> itemsById = resolveItems(dto.getItems());
+                order.getItems().forEach(entityManager::remove);
                 order.getItems().clear();
                 addItems(order, dto.getItems(), itemsById);
                 order.setTotalPrice(calculateTotal(order.getItems()));
@@ -173,24 +187,23 @@ public class OrderService {
     }
 
     /**
-     * Soft delete: the row stays in the database with {@code deleted = true};
-     * {@code @SQLRestriction} makes it invisible to every subsequent query.
-     * Only NEW orders may be deleted — PAID/CANCELLED orders are immutable, so
-     * their deletion is a state conflict (409), not a successful operation.
+     * Soft delete: {@code @SQLDelete} on the entity rewrites the delete into an
+     * {@code UPDATE ... SET deleted = true}, and {@code @SQLRestriction} makes
+     * the row invisible to every subsequent query. Only NEW orders may be
+     * deleted — PAID/CANCELLED orders are immutable, so their deletion is a
+     * state conflict (409), not a successful operation.
      */
     public void delete(UUID id) {
-        Integer deleted = transactionTemplate.execute(status -> {
+        transactionTemplate.execute(status -> {
             Order order = orderRepository.findById(id)
                     .orElseThrow(() -> new OrderNotFoundException("Order not found: " + id));
             if (order.getStatus() != OrderStatus.NEW) {
                 throw new OrderNotDeletableException(
                         "Order in status " + order.getStatus() + " cannot be deleted");
             }
-            return orderRepository.softDelete(id);
+            orderRepository.delete(order);
+            return null;
         });
-        if (deleted == null || deleted == 0) {
-            throw new OrderNotFoundException("Order not found: " + id);
-        }
     }
 
     private Order findWithItemsOrThrow(UUID id) {
@@ -200,13 +213,18 @@ public class OrderService {
 
     /**
      * A missing profile is not an error for reads and updates: the order still
-     * exists, so the response carries {@code user: null}. A userService outage
-     * (5xx/timeout) is still reported as 502.
+     * exists, so the response carries {@code user: null} and
+     * {@code userInfoAvailable = false}. A userService outage degrades the same
+     * way for reads; only order creation (which needs the active flag) fails.
      */
     private UserDto findUserOrNull(UUID userId) {
         try {
             return userServiceClient.getUserById(userId);
         } catch (UserNotFoundException ex) {
+            return null;
+        } catch (UserServiceIntegrationException ex) {
+            log.warn("User profile is unavailable, returning the order without it (userId={}): {}",
+                    userId, ex.getMessage());
             return null;
         }
     }
@@ -245,6 +263,17 @@ public class OrderService {
         if (order.getStatus() != OrderStatus.NEW && (statusChanges || dto.getItems() != null)) {
             throw new InvalidOrderStateException(
                     "Order in status " + order.getStatus() + " cannot be modified");
+        }
+    }
+
+    /**
+     * Status is an administrative field: an owner may edit items of a NEW order,
+     * but only an ADMIN may move it through its lifecycle.
+     */
+    private static void requireAdminForStatusChange(Order order, OrderUpdateDto dto, boolean admin) {
+        boolean statusChanges = dto.getStatus() != null && dto.getStatus() != order.getStatus();
+        if (statusChanges && !admin) {
+            throw new AccessDeniedException("Only an administrator can change the order status");
         }
     }
 

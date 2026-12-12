@@ -19,9 +19,9 @@ import org.springframework.security.core.Authentication;
 import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -36,15 +36,20 @@ import java.util.UUID;
 @RequiredArgsConstructor
 public class OrderController {
 
-    private static final String EMAIL_CLAIM = "email";
+    /**
+     * Task-compliant claim denoting the authenticated user id. authService emits
+     * it alongside the standard {@code sub} claim; it is the only source of the
+     * order owner, so no userService lookup by email is needed.
+     */
+    private static final String USER_ID_CLAIM = "user_id";
 
     private final OrderService orderService;
 
     @PostMapping
     public ResponseEntity<OrderResponseDto> create(Authentication authentication,
                                                    @Valid @RequestBody OrderCreateDto dto) {
-        String email = emailClaim(authentication);
-        return ResponseEntity.status(HttpStatus.CREATED).body(orderService.create(email, dto));
+        return ResponseEntity.status(HttpStatus.CREATED)
+                .body(orderService.create(userIdClaim(authentication), dto));
     }
 
     @GetMapping("/{id}")
@@ -56,19 +61,19 @@ public class OrderController {
     @GetMapping
     @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Page<OrderResponseDto>> getAll(
-            @RequestParam(required = false) OffsetDateTime createdFrom,
-            @RequestParam(required = false) OffsetDateTime createdTo,
+            @RequestParam(required = false) OffsetDateTime startDate,
+            @RequestParam(required = false) OffsetDateTime endDate,
             @RequestParam(required = false) List<OrderStatus> status,
             @PageableDefault(size = 20, sort = "createdAt", direction = Sort.Direction.DESC)
             Pageable pageable) {
-        return ResponseEntity.ok(orderService.getAll(createdFrom, createdTo, status, pageable));
+        return ResponseEntity.ok(orderService.getAll(startDate, endDate, status, pageable));
     }
 
     /**
      * Orders of one user. Kept under /api/orders (not /api/users/{id}/orders)
      * because the gateway routes /api/users/** to userService.
      */
-    @GetMapping("/by-user/{userId}")
+    @GetMapping("/user/{userId}")
     @PreAuthorize("hasRole('ADMIN') or @access.isSelf(#userId, authentication)")
     public ResponseEntity<Page<OrderResponseDto>> getAllByUserId(
             @PathVariable UUID userId,
@@ -77,7 +82,7 @@ public class OrderController {
         return ResponseEntity.ok(orderService.getAllByUserId(userId, pageable));
     }
 
-    @PatchMapping("/{id}")
+    @PutMapping("/{id}")
     @PreAuthorize("hasRole('ADMIN') or @access.isOrderOwner(#id, authentication)")
     public ResponseEntity<OrderResponseDto> update(@PathVariable UUID id,
                                                    @Valid @RequestBody OrderUpdateDto dto,
@@ -92,18 +97,18 @@ public class OrderController {
         return ResponseEntity.noContent().build();
     }
 
-    /**
-     * The order owner is resolved by email: orderService asks userService for the
-     * profile by this claim, so a token without it cannot create an order.
-     */
-    private static String emailClaim(Authentication authentication) {
+    private static UUID userIdClaim(Authentication authentication) {
         if (authentication instanceof JwtAuthenticationToken jwtAuthentication) {
-            String email = jwtAuthentication.getToken().getClaimAsString(EMAIL_CLAIM);
-            if (email != null && !email.isBlank()) {
-                return email;
+            String value = jwtAuthentication.getToken().getClaimAsString(USER_ID_CLAIM);
+            if (value != null && !value.isBlank()) {
+                try {
+                    return UUID.fromString(value);
+                } catch (IllegalArgumentException ex) {
+                    throw new MissingClaimException("The user_id claim is not a valid UUID");
+                }
             }
         }
-        throw new MissingClaimException("The access token does not contain an email claim");
+        throw new MissingClaimException("The access token does not contain a user_id claim");
     }
 
     private static boolean isAdmin(Authentication authentication) {
